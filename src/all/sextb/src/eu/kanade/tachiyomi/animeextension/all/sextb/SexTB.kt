@@ -918,8 +918,8 @@ class SexTB :
             }
         }
 
-        // 3. Top learned core concept via fast JSON /ajax/search!
-        val titleQuery = tasteEngine.buildTitleSearchQueries(maxQueries = 1).firstOrNull()
+        // 3. Top learned core concept / JAV prefix via fast JSON /ajax/search!
+        val titleQuery = tasteEngine.buildTitleSearchQueries(maxQueries = 2, sourceId = "sextb").firstOrNull()
         if (!titleQuery.isNullOrBlank() && sourcesFetched < 3) {
             collect(runCatching { searchViaAjaxMovies(titleQuery, page) }.getOrNull())
         }
@@ -933,6 +933,10 @@ class SexTB :
         }
 
         val ranked = tasteEngine.rankCandidates(combined, excludeWatched = true, blendWithOriginalRank = false)
+        if (page == 1 && ranked.isNotEmpty()) {
+            tasteEngine.recordImpressions(ranked, topK = 12)
+            tasteEngine.logRankingExplanation("SexTB-ForYou", ranked) { "sextb" }
+        }
         return AnimesPage(ranked, anyNext)
     }
 
@@ -1185,6 +1189,7 @@ class SexTB :
                 tagsList = details.genre?.split(',')?.map(String::trim).orEmpty(),
                 performersList = details.artist?.split(',')?.map(String::trim).orEmpty(),
                 studiosList = listOfNotNull(studio),
+                durationMinutes = tasteEngine.extractDurationMinutes(details.title, details.description, doc.metadataText("Runtimes:", "Runtime:")),
             )
         }
         details
@@ -1261,12 +1266,7 @@ class SexTB :
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
         // Also learn from saved Library entries whenever Library Update runs.
         if (isSmartTasteEnabled() && anime.title.isNotBlank()) {
-            tasteEngine.recordBrowse(
-                url = anime.url,
-                title = anime.title,
-                tagsList = anime.genre?.split(',')?.map(String::trim).orEmpty(),
-                performersList = anime.artist?.split(',')?.map(String::trim).orEmpty(),
-            )
+            tasteEngine.recordLibraryAnime(anime)
         }
         return listOf(
             SEpisode.create().apply {
@@ -1448,12 +1448,17 @@ class SexTB :
                 val genres = document.metadataLinks("Genre(s):", "Genre:")?.split(',')?.map(String::trim).orEmpty()
                 val studio = document.metadataText("Studio:")
                 val relUrl = referer.toHttpUrlOrNull()?.encodedPath ?: referer
+                val playDur = tasteEngine.extractDurationMinutes(
+                    playTitle,
+                    document.metadataText("Runtimes:", "Runtime:"),
+                )
                 tasteEngine.recordPlay(
                     url = relUrl,
                     title = playTitle,
                     tagsList = genres,
                     performersList = cast,
                     studiosList = listOfNotNull(studio),
+                    durationMinutes = playDur,
                 )
             }
         }

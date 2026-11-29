@@ -1,7 +1,7 @@
 ext {
     extName = 'Smart For You'
     extClass = '.SmartForYou'
-    extVersionCode = 8
+    extVersionCode = 9
     isNsfw = true
 }
 

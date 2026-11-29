@@ -168,15 +168,12 @@ class SmartForYou :
         if (!isAutoSourceMode()) {
             return allowed.take(limit)
         }
-        val rankedIds = tasteEngine.snapshot().topSources
-            .map { SOURCE_ALIASES[it] ?: it }
-            .distinct()
-            .filter { id -> allowed.any { it.id == id } }
-        val picked = mutableListOf<SourceDef>()
-        for (id in rankedIds) {
-            if (picked.size >= limit) break
-            allowed.firstOrNull { it.id == id }?.let(picked::add)
-        }
+        val selectedIds = tasteEngine.selectSourcesWithExploration(
+            allowedIds = allowed.map { it.id },
+            limit = limit,
+            aliases = SOURCE_ALIASES,
+        )
+        val picked = selectedIds.mapNotNull { id -> allowed.firstOrNull { it.id == id } }.toMutableList()
         for (fallback in allowed) {
             if (picked.size >= limit) break
             if (picked.none { it.id == fallback.id }) picked += fallback
@@ -230,7 +227,12 @@ class SmartForYou :
                 lastSearchRecordedMs = now
                 tasteEngine.recordSearchOrFilter(query = cleanQuery)
             }
-            return@withContext searchAcrossSources(page, cleanQuery, sources)
+            return@withContext searchAcrossSources(
+                page = page,
+                query = cleanQuery,
+                sources = sources,
+                hasExplicitSourceFilter = checkedSourceIds.isNotEmpty(),
+            )
         }
 
         val mode = when (modeValue) {
@@ -252,45 +254,35 @@ class SmartForYou :
         mode: FeedMode,
     ): AnimesPage {
         val snap = tasteEngine.snapshot()
-        // Always prioritize MMF + Group themes (mmf, gangbang, dp, foursome, orgy) across
-        // ALL active sources so sources #2-#5 never drift into solo/family/FFM feeds!
-        val primaryGroupThemes = buildList {
-            for (g in GROUP_DISCOVERY_ORDER) {
-                if (g in snap.topConcepts || g in snap.softAnchors || g == "mmf" || g == "gangbang" || g == "dp") {
-                    add(g)
-                }
-            }
-            for (c in snap.topConcepts) {
-                if (c !in this) add(c)
-            }
-        }.distinct()
-        val coreConcepts = primaryGroupThemes
-        val tasteQueries = buildList {
-            addAll(primaryGroupThemes.take(5))
-            addAll(tasteEngine.buildTitleSearchQueries(maxQueries = 5))
-            snap.topPerformers.firstOrNull()?.let(::add)
-        }.distinct()
         val nonJavMinMin = snap.preferredNonJavMinMinutes
+        val preferNewest = mode == FeedMode.LATEST
+        val useTasteDiscovery = mode == FeedMode.FOR_YOU || mode == FeedMode.LATEST
+
+        val retrievalPlan = if (useTasteDiscovery) {
+            tasteEngine.buildRetrievalPlan(
+                sources = sources.map { SmartTasteEngine.SourceMeta(it.id, it.isJav, it.isArabic, it.isShortForm) },
+                page = page,
+                newest = preferNewest,
+            )
+        } else {
+            emptyMap()
+        }
 
         Log.i(
             TAG,
-            "ForYou mode=$mode sources=${sources.map { it.id }} core=${coreConcepts.take(6)} anchors=${snap.softAnchors} nonJavMin=${nonJavMinMin}m",
+            "ForYou mode=$mode page=$page sources=${sources.map { it.id }} arms=${retrievalPlan.entries.joinToString { "${it.key}->${it.value.id}" }} nonJavMin=${nonJavMinMin}m",
         )
 
-        val useTasteDiscovery = (mode == FeedMode.FOR_YOU || mode == FeedMode.LATEST) && tasteQueries.isNotEmpty()
-        val preferNewest = mode == FeedMode.LATEST
-
-        val batches = fetchInParallel(sources) { idx, src ->
-            if (!useTasteDiscovery) {
+        val batches = fetchInParallel(sources) { _, src ->
+            val arm = retrievalPlan[src.id]
+            if (!useTasteDiscovery || arm == null) {
                 browseSource(src.id, page, latest = preferNewest)
             } else {
                 fetchSourceAdaptive(
                     src = src,
-                    idx = idx,
+                    arm = arm,
                     page = page,
-                    coreConcepts = coreConcepts,
                     softAnchors = snap.softAnchors,
-                    tasteQueries = tasteQueries,
                     nonJavMinMin = nonJavMinMin,
                     newest = preferNewest,
                 )
@@ -326,75 +318,41 @@ class SmartForYou :
             if (!alreadyShown) seenFeedKeys.addAll(keys)
             !alreadyShown
         }
+        if (page == 1 && ranked.isNotEmpty() && tasteEngine.isEnabled()) {
+            tasteEngine.recordImpressions(ranked, topK = 12)
+            tasteEngine.logRankingExplanation("SmartForYou-$mode", ranked) { detectSourceId(it.url) }
+        }
         return AnimesPage(ranked, merged.hasNextPage)
     }
 
     /**
-     * Source-diverse taste ranking:
-     * 1. Scores every unseen video via SmartTasteEngine (MMF top priority, Group bonus,
-     *    FFM -12 penalty, 25m+ non-JAV duration boost).
-     * 2. Sorts each source's own bucket descending by score so every source puts its
-     *    strongest MMF / Group / DP / 25m+ match first.
-     * 3. Round-robin interleaves across all active sources (ordered by each bucket's best
-     *    score) so every screen mixes multiple sources instead of stacking 10 from one site!
+     * Source-diverse taste ranking powered by SmartTasteEngine v2:
+     * - Cross-source near-duplicate collapse (identical scenes across PornHub/XVideos/XNXX or JAV mirrors)
+     * - Greedy MMR diversity across source, concept set, performer, and JAV prefix
+     * - Negative-score guardrail so weak off-topic items never hijack top slots
      */
     private fun interleaveRankedBySource(
         items: List<SAnime>,
         blendWithOriginalRank: Boolean,
-    ): List<SAnime> {
-        val unseen = items.filterNot { tasteEngine.isWatched(it.url, it.title) }
-        if (unseen.isEmpty()) return emptyList()
-        if (!tasteEngine.hasLearnedProfile()) return unseen
-
-        val bySource = LinkedHashMap<String, MutableList<Pair<SAnime, Double>>>()
-        val total = unseen.size.coerceAtLeast(1)
-        unseen.forEachIndexed { idx, anime ->
-            val rawScore = tasteEngine.scoreCandidate(anime.title, anime.url)
-            val finalScore = if (blendWithOriginalRank && rawScore > -500.0) {
-                rawScore + (total - idx).toDouble() / total * 1.8
-            } else {
-                rawScore
-            }
-            val srcId = detectSourceId(anime.url) ?: "other"
-            bySource.getOrPut(srcId) { mutableListOf() }.add(anime to finalScore)
-        }
-
-        // Sort each source's bucket descending by score, then order sources by their top pick
-        val queues = bySource.values
-            .map { bucket -> bucket.sortedByDescending { it.second }.toMutableList() }
-            .sortedByDescending { it.firstOrNull()?.second ?: Double.NEGATIVE_INFINITY }
-
-        val out = ArrayList<SAnime>(unseen.size)
-        var progressed = true
-        while (progressed) {
-            progressed = false
-            for (q in queues) {
-                if (q.isNotEmpty()) {
-                    out += q.removeAt(0).first
-                    progressed = true
-                }
-            }
-        }
-        return out
-    }
+    ): List<SAnime> = tasteEngine.rankCandidatesDiversified(
+        items = items,
+        excludeWatched = true,
+        blendWithOriginalRank = blendWithOriginalRank,
+        lambda = 0.72,
+        sourceResolver = { detectSourceId(it.url) },
+    )
 
     /**
-     * Adaptive soft-mandatory fetcher per source:
-     * 1. Picks themes actually supported by [src] (mapping concepts to native category slugs
-     *    or Arabic/site-native queries).
-     * 2. On non-JAV tube sources supporting URL duration filters (PornHub/XVideos/XNXX),
-     *    starts with `20+ min` / `25m+` duration filter AND combo/anchor theme.
-     * 3. Checks unseen yield — if too narrow (< [MIN_HEALTHY_YIELD]), smoothly relaxes:
-     *    combo -> single concept -> drop strict URL duration filter -> popular/latest browse,
-     *    while keeping all results scored by SmartTasteEngine (anchors + duration).
+     * Adaptive portfolio-driven fetcher per source:
+     * Executes the assigned [SmartTasteEngine.RetrievalArm] (`CORE_CONCEPT`, `CONCEPT_PAIR`,
+     * `PERFORMER`, `STUDIO`, `JAV_PREFIX`, or `EXPLORE_CONCEPT`) with smooth relaxation and
+     * tags retrieved items so actual plays credit the winning bandit arm!
      */
     private fun fetchSourceAdaptive(
         src: SourceDef,
-        idx: Int,
+        arm: SmartTasteEngine.RetrievalArm,
         page: Int,
-        coreConcepts: List<String>,
         softAnchors: List<String>,
-        tasteQueries: List<String>,
         nonJavMinMin: Int,
         newest: Boolean,
     ): AnimesPage {
@@ -428,63 +386,96 @@ class SmartForYou :
             return added
         }
 
-        // Choose rotated primary concept strictly from TOP GROUP/MMF themes (mmf, gangbang, dp, foursome, orgy)
-        val groupPool = coreConcepts.filter { it in GROUP_DISCOVERY_ORDER }.ifEmpty { GROUP_DISCOVERY_ORDER }
-        val primaryConcept = groupPool[idx % groupPool.size]
-        val anchorPartner = softAnchors.firstOrNull { it != primaryConcept && it in COMBO_FRIENDLY_CONCEPTS }
+        val isSearchTube = src.id in setOf("pornhub", "xvideos", "xnxx", "xmoviesforyou", "rule34video")
+        val fallbackCore = softAnchors.firstOrNull { it in GROUP_DISCOVERY_ORDER } ?: "mmf"
 
-        // Pass 1: Native category/genre browse for supported concept (fast, high precision!)
-        if (primaryConcept != null) {
-            val nativePage = runCatching {
-                browseSourceByConcept(src.id, page, primaryConcept, newest = newest, minDurationMin = if (wantDurFilter) nonJavMinMin else 0)
-            }.getOrNull()
-            absorb(nativePage)
-        }
+        when (arm.kind) {
+            SmartTasteEngine.ArmKind.PERFORMER,
+            SmartTasteEngine.ArmKind.STUDIO,
+            SmartTasteEngine.ArmKind.JAV_PREFIX,
+            -> {
+                // Pass 1: Entity query (paired with anchor on Western tubes when available)
+                val armSecondary = arm.secondary
+                val pairedQ = if (isSearchTube && armSecondary != null && arm.kind != SmartTasteEngine.ArmKind.JAV_PREFIX) {
+                    "${arm.primary} ${conceptQueryForSource(src, armSecondary)}".trim()
+                } else {
+                    arm.primary
+                }
+                absorb(runCatching { searchSource(src.id, page, pairedQ, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest) }.getOrNull())
+                // Pass 2: Bare entity query if paired query was narrow
+                if (collected.size < MIN_HEALTHY_YIELD && pairedQ != arm.primary) {
+                    absorb(runCatching { searchSource(src.id, page, arm.primary, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest) }.getOrNull())
+                }
+                // Pass 3: Relax URL duration filter on bare entity
+                if (collected.size < MIN_HEALTHY_YIELD && wantDurFilter) {
+                    absorb(runCatching { searchSource(src.id, page, arm.primary, minDurationMin = 0, newest = newest) }.getOrNull())
+                }
+                // Pass 4: Backfill with native core group concept so feed stays rich
+                if (collected.size < 4) {
+                    absorb(runCatching { browseSourceByConcept(src.id, page, fallbackCore, newest = newest, minDurationMin = if (wantDurFilter) nonJavMinMin else 0) }.getOrNull())
+                }
+            }
 
-        // Pass 2: On search-friendly non-JAV tubes, try an anchor combo (e.g. "threesome dp" / "gangbang slut")
-        // with duration filter if Pass 1 didn't run or yielded too few items.
-        if (collected.size < MIN_HEALTHY_YIELD && primaryConcept != null && anchorPartner != null &&
-            src.id in setOf("pornhub", "xvideos", "xnxx", "xmoviesforyou", "rule34video")
-        ) {
-            val comboQuery = "${conceptQueryForSource(src, primaryConcept)} ${conceptQueryForSource(src, anchorPartner)}".trim()
-            val comboPage = runCatching {
-                searchSource(src.id, page, comboQuery, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest)
-            }.getOrNull()
-            absorb(comboPage)
-        }
+            SmartTasteEngine.ArmKind.CONCEPT_PAIR,
+            SmartTasteEngine.ArmKind.EXPLORE_CONCEPT,
+            -> {
+                val primaryConcept = arm.primary
+                val secondaryConcept = arm.secondary
+                // Pass 1: On search tubes, directly query the learned pair (e.g. "mmf dp" or "creampie mmf")
+                if (isSearchTube && secondaryConcept != null) {
+                    val comboQuery = "${conceptQueryForSource(src, primaryConcept)} ${conceptQueryForSource(src, secondaryConcept)}".trim()
+                    absorb(runCatching { searchSource(src.id, page, comboQuery, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest) }.getOrNull())
+                }
+                // Pass 2: Native category/genre browse for primary concept
+                if (collected.size < MIN_HEALTHY_YIELD) {
+                    absorb(runCatching { browseSourceByConcept(src.id, page, primaryConcept, newest = newest, minDurationMin = if (wantDurFilter) nonJavMinMin else 0) }.getOrNull())
+                }
+                // Pass 3: Single concept search
+                if (collected.size < MIN_HEALTHY_YIELD) {
+                    val q = conceptQueryForSource(src, primaryConcept)
+                    absorb(runCatching { searchSource(src.id, page, q, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest) }.getOrNull())
+                }
+                // Pass 4: Relax URL duration filter
+                if (collected.size < MIN_HEALTHY_YIELD && wantDurFilter) {
+                    val q = conceptQueryForSource(src, primaryConcept)
+                    absorb(runCatching { searchSource(src.id, page, q, minDurationMin = 0, newest = newest) }.getOrNull())
+                }
+            }
 
-        // Pass 3: Single concept search (with duration filter on non-JAV tubes & longest sort on Arabic KVS)
-        if (collected.size < MIN_HEALTHY_YIELD) {
-            val qRaw = primaryConcept ?: tasteQueries[idx % tasteQueries.size]
-            val q = conceptQueryForSource(src, qRaw)
-            val singlePage = runCatching {
-                searchSource(src.id, page, q, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest)
-            }.getOrNull()
-            absorb(singlePage)
-        }
-
-        // Pass 4 (Adaptive relaxation!): If URL duration filter was too strict, relax URL param
-        // while STILL keeping our client-side >=20m / >=15m duration filter (so 4-6m clips never sneak in!).
-        if (collected.size < MIN_HEALTHY_YIELD && wantDurFilter) {
-            val qRaw = primaryConcept ?: tasteQueries[idx % tasteQueries.size]
-            val q = conceptQueryForSource(src, qRaw)
-            val relaxedPage = runCatching {
-                searchSource(src.id, page, q, minDurationMin = 0, newest = newest)
-            }.getOrNull()
-            absorb(relaxedPage)
+            SmartTasteEngine.ArmKind.CORE_CONCEPT -> {
+                val primaryConcept = arm.primary
+                val anchorPartner = softAnchors.firstOrNull { it != primaryConcept && it in COMBO_FRIENDLY_CONCEPTS }
+                // Pass 1: Native category/genre browse for supported concept (fast, high precision!)
+                absorb(runCatching { browseSourceByConcept(src.id, page, primaryConcept, newest = newest, minDurationMin = if (wantDurFilter) nonJavMinMin else 0) }.getOrNull())
+                // Pass 2: On search-friendly non-JAV tubes, try an anchor combo
+                if (collected.size < MIN_HEALTHY_YIELD && anchorPartner != null && isSearchTube) {
+                    val comboQuery = "${conceptQueryForSource(src, primaryConcept)} ${conceptQueryForSource(src, anchorPartner)}".trim()
+                    absorb(runCatching { searchSource(src.id, page, comboQuery, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest) }.getOrNull())
+                }
+                // Pass 3: Single concept search
+                if (collected.size < MIN_HEALTHY_YIELD) {
+                    val q = conceptQueryForSource(src, primaryConcept)
+                    absorb(runCatching { searchSource(src.id, page, q, minDurationMin = if (wantDurFilter) nonJavMinMin else 0, newest = newest) }.getOrNull())
+                }
+                // Pass 4: Relax URL duration filter while preserving client-side >=20m guard
+                if (collected.size < MIN_HEALTHY_YIELD && wantDurFilter) {
+                    val q = conceptQueryForSource(src, primaryConcept)
+                    absorb(runCatching { searchSource(src.id, page, q, minDurationMin = 0, newest = newest) }.getOrNull())
+                }
+            }
         }
 
         // Pass 5: Final fallback to source browse (still filtered by hardMinDur!).
         if (collected.size < 4) {
-            val fallbackPage = runCatching { browseSource(src.id, page, latest = newest) }.getOrNull()
-            absorb(fallbackPage)
+            absorb(runCatching { browseSource(src.id, page, latest = newest) }.getOrNull())
         }
 
-        // Only if < 4 long videos exist for this source, backfill from 15–19m medium pool (never 4-6m!).
+        // Only if < 4 long videos exist for this source, backfill from 20–24m soft medium pool (never <20m!).
         if (collected.size < 4 && softMediumPool.isNotEmpty()) {
             collected += softMediumPool.take(6 - collected.size)
         }
 
+        tasteEngine.tagRetrievedItems(arm.id, collected)
         return AnimesPage(collected, anyNext)
     }
 
@@ -614,15 +605,32 @@ class SmartForYou :
         page: Int,
         query: String,
         sources: List<SourceDef>,
+        hasExplicitSourceFilter: Boolean = false,
     ): AnimesPage {
-        val queryConcepts = tasteEngine.extractConcepts(query)
-        val hasArabic = query.any { it in '\u0600'..'\u06FF' }
-        val nonJavMinMin = tasteEngine.preferredNonJavMinMinutes()
-        val batches = fetchInParallel(sources) { _, src ->
-            val translated = translateSearchQueryForSource(src, query, queryConcepts, hasArabic)
+        val intent = tasteEngine.parseSearchIntent(query)
+
+        // Smart JAV code routing: searching e.g. "SSIS-698" or "DLDSS 564" routes straight to enabled JAV sources!
+        val effectiveSources = if (intent.javCode != null && !hasExplicitSourceFilter) {
+            ALL_SOURCES.filter { it.isJav && isSourceAllowed(it.id) }
+                .ifEmpty { ALL_SOURCES.filter { it.isJav } }
+                .take(6)
+        } else {
+            sources
+        }
+
+        val effectiveMinDur = intent.explicitMinDurationMin
+            ?: if (intent.javCode != null) 0 else tasteEngine.preferredNonJavMinMinutes()
+
+        Log.i(
+            TAG,
+            "Search q='${intent.rawQuery}' clean='${intent.cleanQuery}' jav=${intent.javCode} dur=${effectiveMinDur}m concepts=${intent.concepts} trans=${intent.transliteratedEntity} sources=${effectiveSources.map { it.id }}",
+        )
+
+        val batches = fetchInParallel(effectiveSources) { _, src ->
+            val translated = translateSearchQueryForSource(src, intent)
                 ?: return@fetchInParallel AnimesPage(emptyList(), false)
-            val durMin = if (!src.isJav && !src.isShortForm && src.supportsDurationQuery && nonJavMinMin >= 20) {
-                nonJavMinMin
+            val durMin = if (!src.isJav && !src.isShortForm && src.supportsDurationQuery && effectiveMinDur >= 20) {
+                effectiveMinDur
             } else {
                 0
             }
@@ -632,7 +640,6 @@ class SmartForYou :
             if (strictHits != null && strictHits.animes.size >= 4) {
                 strictHits
             } else if (durMin > 0) {
-                // Relax duration URL param if search was narrow
                 val relaxed = runCatching {
                     searchSource(src.id, page, translated, minDurationMin = 0, newest = false)
                 }.getOrNull()
@@ -643,8 +650,12 @@ class SmartForYou :
             }
         }
         val merged = interleaveUnique(batches)
-        val searchPool = if (nonJavMinMin >= 20) {
-            val minFloor = (nonJavMinMin - 5).coerceAtLeast(20)
+        val searchPool = if (effectiveMinDur >= 20 && intent.javCode == null) {
+            val minFloor = if (intent.explicitMinDurationMin != null) {
+                (effectiveMinDur - 3).coerceAtLeast(15)
+            } else {
+                (effectiveMinDur - 5).coerceAtLeast(20)
+            }
             val longMatches = merged.animes.filter { anime ->
                 val srcId = detectSourceId(anime.url)
                 val isJavOrShort = srcId != null && (tasteEngine.isJavSource(srcId) || tasteEngine.isShortFormSource(srcId))
@@ -660,7 +671,7 @@ class SmartForYou :
             merged.animes
         }
         if (page <= 1) seenFeedKeys.clear()
-        val ranked = rankSearchResults(query, queryConcepts, searchPool).filter { anime ->
+        val ranked = rankSearchResults(intent, searchPool).filter { anime ->
             val keys = tasteEngine.extractKnownKeys(anime.url, anime.title)
             val alreadyShown = keys.any { it in seenFeedKeys }
             if (!alreadyShown) seenFeedKeys.addAll(keys)
@@ -670,72 +681,60 @@ class SmartForYou :
     }
 
     /**
-     * Translates user search intent across English, Arabic & JAV sources so:
-     * - Searching English (`gangbang`, `mmf`, `dp`, `foursome`, `milf`) also finds matching Arabic videos.
-     * - Searching Arabic (`جماعي`, `ولدين وبنت`, `شرموطة`, `امهات`) also finds matching PornHub/XVideos/XMovies/JAV videos!
-     * - Returns `null` for English-only sources when the query is a free-form Arabic sentence with no English concept.
+     * Multi-concept bilingual search translator powered by [SmartTasteEngine.SearchIntent]:
+     * - Routes JAV codes (`SSIS-698`) cleanly to JAV sources.
+     * - Translates up to 2 concepts EN <-> AR (`milf gangbang` -> `امهات جماعي`, `جماعي خلفي` -> `gangbang anal`).
+     * - Transliterates Arabic star/studio names (`ميا خليفة` -> `mia khalifa`, `بلاكيد` -> `blacked`).
      */
     private fun translateSearchQueryForSource(
         src: SourceDef,
-        rawQuery: String,
-        queryConcepts: Set<String>,
-        hasArabic: Boolean,
+        intent: SmartTasteEngine.SearchIntent,
     ): String? {
-        val clean = rawQuery.trim()
+        if (intent.javCode != null) {
+            return if (src.isJav) intent.javCode else null
+        }
+        val clean = intent.cleanQuery
         val lower = clean.lowercase(Locale.ROOT)
-        val primaryConcept = queryConcepts.firstOrNull()
+        val matchedConcepts = intent.concepts.filter { it !in setOf("uncensored", "english subtitle") }
 
         if (src.isArabic) {
-            if (hasArabic) return clean
-            // Map English concept search to Arabic equivalent if it's a pure concept query
-            if (primaryConcept != null && clean.split(Regex("""\s+""")).size <= 3) {
-                ARABIC_CONCEPT_QUERIES[primaryConcept]?.let { return it }
+            if (intent.hasArabic) return clean
+            val words = clean.split(Regex("""\s+""")).filter(String::isNotBlank)
+            if (matchedConcepts.isNotEmpty() && words.size <= 4) {
+                val arTerms = matchedConcepts.mapNotNull { ARABIC_CONCEPT_QUERIES[it] }.distinct().take(2)
+                if (arTerms.isNotEmpty()) return arTerms.joinToString(" ")
             }
             return clean
         }
 
         // Non-Arabic source (Western / JAV / Rule34)
-        if (hasArabic) {
-            return when (primaryConcept) {
-                "mmf" -> if (src.isJav) "3p" else "mmf threesome"
+        if (intent.hasArabic) {
+            if (intent.transliteratedEntity != null) return intent.transliteratedEntity
+            if (matchedConcepts.isEmpty()) return null
+            val translated = matchedConcepts.take(2).mapNotNull { c ->
+                when (c) {
+                    "mmf" -> if (src.isJav) "3p" else "mmf threesome"
 
-                "threesome" -> if (src.isJav) "threesome" else "mmf threesome"
+                    "threesome" -> if (src.isJav) "threesome" else "mmf threesome"
 
-                "foursome" -> if (src.isJav) "4p" else "foursome"
+                    "foursome" -> if (src.isJav) "4p" else "foursome"
 
-                "gangbang" -> "gangbang"
+                    "dp" -> if (src.id == "xmoviesforyou") {
+                        "dp"
+                    } else if (src.isJav) {
+                        "anal"
+                    } else {
+                        "double penetration"
+                    }
 
-                "dp" -> if (src.id == "xmoviesforyou") {
-                    "dp"
-                } else if (src.isJav) {
-                    "anal"
-                } else {
-                    "double penetration"
+                    "stepfamily" -> "stepmom"
+
+                    else -> c
                 }
-
-                "orgy" -> "orgy"
-
-                "slut" -> "slut"
-
-                "anal" -> "anal"
-
-                "milf" -> "milf"
-
-                "cuckold" -> "cuckold"
-
-                "stepfamily" -> "stepmom"
-
-                "lesbian" -> "lesbian"
-
-                "massage" -> "massage"
-
-                "creampie" -> "creampie"
-
-                else -> null // Don't send raw untranslatable Arabic sentence to PornHub/XVideos!
-            }
+            }.distinct()
+            return translated.joinToString(" ").ifBlank { null }
         }
 
-        // Clean English query normalization per source
         return when (lower) {
             "dp" -> if (src.id == "xmoviesforyou") {
                 "dp"
@@ -754,70 +753,109 @@ class SmartForYou :
     }
 
     /**
-     * Ranks search hits by QUERY RELEVANCE FIRST (exact phrase + matched words + bilingual
-     * concept match), using SmartTasteEngine (MMF/FFM/25m+ duration) only as a gentle
-     * tie-breaker, then interleaving across sources for clean diversity.
+     * Field-weighted BM25-Lite search scorer + cross-source near-dedup + light MMR diversity (lambda=0.85):
+     * - Exact JAV code (+120) > exact phrase (+42) > BM25 token relevance + full coverage (+22) + concepts
+     * - Gentle taste tie-breaker that respects `intent.overrideCompositionPenalty` (so explicit FFM/lesbian works!)
      */
     private fun rankSearchResults(
-        query: String,
-        queryConcepts: Set<String>,
+        intent: SmartTasteEngine.SearchIntent,
         items: List<SAnime>,
     ): List<SAnime> {
         if (items.isEmpty()) return emptyList()
-        val lowerQ = query.trim().lowercase(Locale.ROOT)
-        val queryTokens = lowerQ.split(Regex("""[^\p{L}\p{N}]+"""))
-            .filter { it.length >= 2 }
-            .distinct()
-        val translatedTerms = queryConcepts.flatMap { c ->
-            listOfNotNull(c, ARABIC_CONCEPT_QUERIES[c])
+        val normClean = tasteEngine.normalizeArabic(intent.cleanQuery.lowercase(Locale.ROOT))
+        val queryTokens = intent.normalizedTokens
+        val translatedTerms = buildList {
+            intent.transliteratedEntity?.let(::add)
+            for (c in intent.concepts) {
+                add(c)
+                ARABIC_CONCEPT_QUERIES[c]?.let { add(tasteEngine.normalizeArabic(it)) }
+            }
         }.distinct()
 
-        val bySource = LinkedHashMap<String, MutableList<Pair<SAnime, Double>>>()
+        val candTokenSets = items.map { anime ->
+            val normTitle = tasteEngine.normalizeArabic(anime.title.lowercase(Locale.ROOT))
+            val toks = normTitle.split(Regex("""[^\p{L}\p{N}]+"""))
+                .map { tasteEngine.stemArabicToken(it.trim()) }
+                .filter { it.length >= 2 }
+                .toSet()
+            normTitle to toks
+        }
+        val avgLen = candTokenSets.map { it.second.size }.average().coerceAtLeast(4.0)
+
+        val scoreMap = HashMap<SAnime, Double>(items.size)
         items.forEachIndexed { idx, anime ->
-            val lowerTitle = anime.title.lowercase(Locale.ROOT)
+            val (normTitle, tokSet) = candTokenSets[idx]
             var rel = 0.0
-            if (lowerQ.length >= 2 && lowerTitle.contains(lowerQ)) {
-                rel += 35.0
+
+            // 1. Exact JAV code match
+            val javCode = intent.javCode
+            if (javCode != null) {
+                val codeLower = javCode.lowercase(Locale.ROOT)
+                val codeNoDash = codeLower.replace("-", "")
+                if (normTitle.contains(codeLower) || anime.url.lowercase(Locale.ROOT).contains(codeLower) || normTitle.replace("-", "").contains(codeNoDash)) {
+                    rel += 120.0
+                }
             }
-            for (tok in queryTokens) {
-                if (lowerTitle.contains(tok)) rel += 14.0
+
+            // 2. Exact normalized phrase match
+            if (normClean.length >= 2 && normTitle.contains(normClean)) {
+                rel += 42.0
             }
-            if (queryConcepts.isNotEmpty()) {
+
+            // 3. Field-weighted BM25-Lite over stemmed query tokens
+            var matchedTokCount = 0
+            val lenNorm = 0.55 + 0.45 * (tokSet.size / avgLen)
+            for (qTok in queryTokens) {
+                if (qTok in tokSet || (qTok.length >= 4 && normTitle.contains(qTok))) {
+                    matchedTokCount++
+                    val idf = when {
+                        qTok in LOW_INFO_SEARCH_WORDS -> 0.45
+                        qTok.length >= 6 || qTok.any(Char::isDigit) -> 1.35
+                        else -> 1.0
+                    }
+                    rel += 15.0 * idf * (2.2 / (1.0 + 1.2 * lenNorm))
+                }
+            }
+            if (queryTokens.size >= 2 && matchedTokCount == queryTokens.size) {
+                rel += 22.0
+            }
+
+            // 4. Canonical concept overlap
+            if (intent.concepts.isNotEmpty()) {
                 val candConcepts = tasteEngine.extractConcepts(anime.title)
-                val overlap = queryConcepts.count { it in candConcepts }
-                rel += overlap * 24.0
+                val overlap = intent.concepts.count { it in candConcepts }.coerceAtMost(3)
+                rel += overlap * 20.0
             }
+
+            // 5. Bilingual translated / transliterated term match
             for (term in translatedTerms) {
-                if (lowerTitle.contains(term)) rel += 12.0
+                if (term.length >= 2 && normTitle.contains(term)) rel += 10.0
             }
-            // Gentle taste + duration tie-breaker (never overrides actual query match!)
+
+            // 6. Gentle taste tie-breaker (respects explicit FFM/lesbian/solo search!)
             val tasteTie = if (tasteEngine.hasLearnedProfile()) {
-                tasteEngine.scoreCandidate(anime.title, anime.url).coerceIn(-15.0, 25.0) * 0.25
+                tasteEngine.scoreCandidate(
+                    title = anime.title,
+                    url = anime.url,
+                    sourceHint = detectSourceId(anime.url),
+                    overrideCompositionPenalty = intent.overrideCompositionPenalty,
+                    includeFreshness = false,
+                ).coerceIn(-8.0, 20.0) * 0.20
             } else {
                 0.0
             }
-            val posTie = (items.size - idx).toDouble() / items.size.coerceAtLeast(1) * 2.0
-            val totalScore = rel + tasteTie + posTie
-            val srcId = detectSourceId(anime.url) ?: "other"
-            bySource.getOrPut(srcId) { mutableListOf() }.add(anime to totalScore)
+            val posTie = (items.size - idx).toDouble() / items.size.coerceAtLeast(1) * 1.5
+            scoreMap[anime] = rel + tasteTie + posTie
         }
 
-        val queues = bySource.values
-            .map { bucket -> bucket.sortedByDescending { it.second }.toMutableList() }
-            .sortedByDescending { it.firstOrNull()?.second ?: Double.NEGATIVE_INFINITY }
-
-        val out = ArrayList<SAnime>(items.size)
-        var progressed = true
-        while (progressed) {
-            progressed = false
-            for (q in queues) {
-                if (q.isNotEmpty()) {
-                    out += q.removeAt(0).first
-                    progressed = true
-                }
-            }
-        }
-        return out
+        return tasteEngine.rankCandidatesDiversified(
+            items = items,
+            excludeWatched = false,
+            blendWithOriginalRank = false,
+            lambda = 0.85,
+            sourceResolver = { detectSourceId(it.url) },
+            customScores = scoreMap,
+        )
     }
 
     private fun fetchInParallel(
@@ -867,7 +905,6 @@ class SmartForYou :
         rememberDetailEntitiesForFallbackGuard(details)
         if (tasteEngine.isEnabled()) {
             tasteEngine.recordDetails(anime, details)
-            if (srcId != null) tasteEngine.recordSourceUsage(srcId, 1.5)
         }
         details
     }
@@ -895,7 +932,6 @@ class SmartForYou :
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
         if (tasteEngine.isEnabled() && anime.title.isNotBlank()) {
             tasteEngine.recordLibraryAnime(anime)
-            detectSourceId(toAbsoluteUrl(anime.url))?.let { tasteEngine.recordSourceUsage(it, 1.2) }
         }
         return listOf(
             SEpisode.create().apply {
@@ -922,7 +958,6 @@ class SmartForYou :
         }
         if (tasteEngine.isEnabled()) {
             tasteEngine.recordPlayByUrl(fullUrl)
-            tasteEngine.recordSourceUsage(srcId, 3.5)
         }
         val origin = originOf(fullUrl)
         val wrapped = if (isSeekCacheEnabled()) {
@@ -1666,6 +1701,15 @@ class SmartForYou :
             doc.selectFirst("div.description:contains(Runtime), span.duration, div.duration, .header-right")?.text(),
         )
 
+        val studio = when (srcId) {
+            "pornhub" -> doc.selectFirst("div.userInfo a.bolded, a[href*=/channels/]")?.text()
+            "sextb" -> doc.selectFirst("div.description:contains(Studio) a")?.text()
+            "supjav" -> doc.selectFirst("p:contains(Maker) a, p:contains(Studio) a")?.text()
+            "jable", "missav" -> doc.selectFirst("a[href*=/makers/], a[href*=/studios/]")?.text()
+            "xmoviesforyou" -> doc.selectFirst("a[href*='/studio/'], a[href*='/site/']")?.text()
+            else -> null
+        }?.trim()?.takeIf { it.length in 2..40 && !it.equals(srcId, ignoreCase = true) }
+
         val desc = doc.selectFirst("meta[name=description], meta[property=og:description]")?.attr("content")?.trim()
         return SAnime.create().apply {
             url = fullUrl
@@ -1677,7 +1721,7 @@ class SmartForYou :
             thumbnail_url = thumb
             genre = tags.joinToString().ifBlank { null }
             artist = stars.joinToString().ifBlank { null }
-            author = srcId?.uppercase(Locale.ROOT)
+            author = studio
             description = buildList {
                 if (srcId != null) add("Source: ${ALL_SOURCES.firstOrNull { it.id == srcId }?.label ?: srcId}")
                 if (detailDur != null && detailDur > 0) add("Duration: $detailDur min")
@@ -2549,6 +2593,11 @@ class SmartForYou :
         )
 
         private val GROUP_DISCOVERY_ORDER = listOf("mmf", "gangbang", "dp", "foursome", "orgy")
+
+        private val LOW_INFO_SEARCH_WORDS = setOf(
+            "sex", "porn", "video", "videos", "movie", "hot", "hd", "free", "full", "new",
+            "سكس", "مترجم", "مترجمه", "نيك", "فيلم", "افلام", "فيديو", "كامل",
+        )
 
         private val COMBO_FRIENDLY_CONCEPTS = setOf(
             "mmf", "threesome", "foursome", "dp", "gangbang", "slut", "orgy", "anal", "creampie", "milf", "interracial",

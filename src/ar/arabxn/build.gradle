@@ -1,7 +1,7 @@
 ext {
     extName = 'ArabXN'
     extClass = '.ArabXN'
-    extVersionCode = 24
+    extVersionCode = 25
     overrideVersionCode = 22
     isNsfw = true
 }

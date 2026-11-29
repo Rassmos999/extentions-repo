@@ -294,7 +294,7 @@ class PornHub :
                 reqs += GET(browseUrl(page = page, sort = "ht", category = matchedCat, duration = effectiveDur), headers) to PornHubClient.RateBucket.LISTING
             }
 
-            val titleQueries = tasteEngine.buildTitleSearchQueries(maxQueries = 4)
+            val titleQueries = tasteEngine.buildTitleSearchQueries(maxQueries = 4, sourceId = "pornhub")
             for (q in titleQueries) {
                 if (reqs.size >= 3) break
                 val effectiveQ = when (q) {
@@ -381,6 +381,10 @@ class PornHub :
         }
 
         val ranked = tasteEngine.rankCandidates(durationFiltered, excludeWatched = true, blendWithOriginalRank = false)
+        if (page == 1 && ranked.isNotEmpty()) {
+            tasteEngine.recordImpressions(ranked, topK = 12)
+            tasteEngine.logRankingExplanation("PornHub-ForYou", ranked) { "pornhub" }
+        }
         return AnimesPage(ranked, anyNext)
     }
 
@@ -513,13 +517,7 @@ class PornHub :
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
         // Also learn from saved Library entries whenever Library Update runs.
         if (isSmartTasteEnabled() && anime.title.isNotBlank()) {
-            tasteEngine.recordBrowse(
-                url = anime.url,
-                title = anime.title,
-                tagsList = anime.genre?.split(',')?.map(String::trim).orEmpty(),
-                performersList = listOfNotNull(anime.artist),
-                studiosList = listOfNotNull(anime.author),
-            )
+            tasteEngine.recordLibraryAnime(anime)
         }
         val fullUrl = if (anime.url.startsWith("http", ignoreCase = true)) anime.url else "$baseUrl${anime.url}"
         val cachedHtml = phClient.getCachedPage(fullUrl, PornHubClient.VIDEO_CACHE_TTL_MS)?.html
@@ -590,12 +588,18 @@ class PornHub :
                 val doc = Jsoup.parse(pageResult.html, pageResult.finalUrl)
                 val details = parseDetailsDocument(doc, pageResult.html)
                 val stars = doc.select("div.pornstarsWrapper a").mapNotNull { it.text().trim().takeIf(String::isNotBlank) }
+                val playDur = tasteEngine.extractDurationMinutes(
+                    details.title,
+                    details.description,
+                    doc.selectFirst("meta[property=video:duration], meta[itemprop=duration]")?.attr("content"),
+                )
                 tasteEngine.recordPlay(
                     url = episode.url,
                     title = details.title,
                     tagsList = details.genre?.split(',')?.map(String::trim).orEmpty(),
                     performersList = (stars + listOfNotNull(details.artist)).distinct(),
                     studiosList = listOfNotNull(details.author),
+                    durationMinutes = playDur,
                 )
             }
         }
