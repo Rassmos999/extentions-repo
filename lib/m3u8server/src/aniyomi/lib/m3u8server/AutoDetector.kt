@@ -108,6 +108,10 @@ object AutoDetector {
     fun detectInterleavedSkips(data: ByteArray): List<IntRange> {
         if (data.isEmpty()) return emptyList()
 
+        // Fast-path: if the entire buffer is already clean 188-byte-aligned MPEG-TS,
+        // never scan compressed video payloads for coincidental JPEG/PNG/GIF byte patterns.
+        if (isCleanAlignedMpegTs(data)) return emptyList()
+
         val regions = mutableListOf<IntRange>()
 
         var i = 0
@@ -235,6 +239,16 @@ object AutoDetector {
         }
         merged.add(current)
         return merged
+    }
+
+    private fun isCleanAlignedMpegTs(data: ByteArray): Boolean {
+        if (data.size < MPEG_TS_PACKET_SIZE || data.size % MPEG_TS_PACKET_SIZE != 0) return false
+        var pos = 0
+        while (pos < data.size) {
+            if (data[pos] != MPEG_TS_SYNC) return false
+            pos += MPEG_TS_PACKET_SIZE
+        }
+        return true
     }
 
     /**

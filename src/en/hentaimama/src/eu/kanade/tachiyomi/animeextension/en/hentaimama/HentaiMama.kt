@@ -21,9 +21,11 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.json.JSONArray
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -80,7 +82,8 @@ class HentaiMama :
 
     override fun popularAnimeFromElement(element: Element): SAnime {
         val anime = SAnime.create()
-        val link = element.selectFirst("h3.sc-title a, div.data h3 a, a[href*=/tvshows/]")!!
+        val link = element.selectFirst("h3.sc-title a, div.data h3 a, a[href*=/tvshows/]")
+            ?: element.selectFirst("a[href]")!!
         anime.setUrlWithoutDomain(link.attr("href"))
         val baseTitle = link.text().ifEmpty { element.selectFirst("img")?.attr("alt").orEmpty() }
         val duration = element.selectFirst("span.duration, span.time, div.duration, time, span.badge, div.badge, span.feist, span.time-length")?.text()?.trim()
@@ -113,11 +116,12 @@ class HentaiMama :
 
     override fun episodeListParse(response: Response): List<SEpisode> = super.episodeListParse(response).sortedByDescending { it.episode_number }
 
-    override fun episodeListSelector() = "a.dt-se-item"
+    override fun episodeListSelector() = "a.dt-se-item, ul.episodios li a[href*=/episodes/]"
 
     override fun episodeFromElement(element: Element): SEpisode {
         val episode = SEpisode.create()
-        val title = element.selectFirst("b.dt-se-title")?.text().orEmpty()
+        val title = element.selectFirst("b.dt-se-title")?.text()?.takeIf { it.isNotBlank() }
+            ?: element.text().trim()
         val number = EPISODE_NUMBER_REGEX.find(element.selectFirst("b.dt-se-num")?.text() ?: title)
 
         episode.setUrlWithoutDomain(element.attr("href"))
@@ -155,40 +159,99 @@ class HentaiMama :
             .add("a", postId)
             .build()
 
-        val newHeaders = Headers.headersOf("referer", "$baseUrl/")
+        val ajaxHeaders = headersBuilder()
+            .set("Referer", "$baseUrl/")
+            .set("Origin", baseUrl)
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+
+        val iframeHeaders = headersBuilder()
+            .set("Referer", "$baseUrl/")
+            .build()
+
+        val streamHeaders = headersBuilder()
+            .set("Referer", "$baseUrl/")
+            .set("Origin", baseUrl)
+            .build()
 
         // Returns a JSON array of <iframe> HTML strings, one per mirror.
-        val players = fastClient.newCall(POST("$baseUrl/wp-admin/admin-ajax.php", newHeaders, body))
-            .execute().use { it.body.string() }
-            .replace("\\u0026", "&")
-            .replace("\\/", "/")
-            .replace("\\\"", "\"")
-        val urls = IFRAME_SRC_REGEX.findAll(players)
-            .map { Parser.unescapeEntities(it.groupValues[1], true) }
+        val rawPlayers = fastClient.newCall(POST("$baseUrl/wp-admin/admin-ajax.php", ajaxHeaders, body))
+            .execute().use { resp ->
+                if (!resp.isSuccessful) "" else resp.body.string()
+            }
+        if (rawPlayers.isBlank()) return emptyList()
+
+        val iframeHtmlSnippets = runCatching {
+            val arr = JSONArray(rawPlayers)
+            (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+        }.getOrElse {
+            listOf(
+                rawPlayers
+                    .replace("\\u0026", "&")
+                    .replace("\\/", "/")
+                    .replace("\\\"", "\""),
+            )
+        }
+
+        val urls = iframeHtmlSnippets
+            .flatMap { snippet ->
+                IFRAME_SRC_REGEX.findAll(snippet).map { match ->
+                    Parser.unescapeEntities(match.groupValues[1], true).trim()
+                }.toList()
+            }
+            .filter { it.startsWith("http://") || it.startsWith("https://") }
+            // Skip dead newjav.php mirror (na-01.javprovider.com consistently times out).
+            .filterNot { it.contains("newjav.php", ignoreCase = true) }
             .distinct()
-            .toList()
 
         val extracted = urls.parallelCatchingFlatMapBlocking { url ->
             val mirror = when {
-                url.contains("newjav.php") -> "Mirror 1"
                 url.contains("dt_embed=hls-mp4") -> "Mirror 2"
                 url.contains("dt_embed=r2-mp4") -> "Mirror 3"
                 url.contains("dt_embed=hls") -> "HLS"
                 url.contains("dt_embed=rtmp") -> "Beta"
                 else -> "Default"
             }
-            val page = fastClient.newCall(GET(url, newHeaders)).execute().use { it.body.string() }
+            val page = fastClient.newCall(GET(url, iframeHeaders)).execute().use { resp ->
+                if (!resp.isSuccessful) return@parallelCatchingFlatMapBlocking emptyList()
+                resp.body.string()
+            }
                 .replace("\\u0026", "&")
                 .replace("\\/", "/")
 
-            STREAM_URL_REGEX.findAll(page).map { it.value }.distinct().flatMap { videoUrl ->
-                if (videoUrl.contains(".m3u8")) {
-                    playlistUtils.extractFromHls(videoUrl, referer = "$baseUrl/", videoNameGen = { "$mirror - $it" })
-                } else {
-                    val quality = QUALITY_REGEX.find(videoUrl)?.value
-                    listOf(Video(videoUrl, if (quality != null) "$mirror - $quality" else mirror, videoUrl, headers))
+            STREAM_URL_REGEX.findAll(page)
+                .map { it.value }
+                .filterNot { it.contains("javprovider.com", ignoreCase = true) }
+                .distinct()
+                .flatMap { videoUrl ->
+                    if (videoUrl.contains(".m3u8", ignoreCase = true)) {
+                        val validHls = runCatching {
+                            fastClient.newCall(GET(videoUrl, streamHeaders)).execute().use { r ->
+                                r.isSuccessful && r.body.string().contains("#EXTM3U")
+                            }
+                        }.getOrDefault(false)
+                        if (!validHls) {
+                            emptyList()
+                        } else {
+                            playlistUtils.extractFromHls(
+                                videoUrl,
+                                referer = "$baseUrl/",
+                                videoNameGen = { "$mirror - $it" },
+                            )
+                        }
+                    } else {
+                        val quality = QUALITY_REGEX.find(videoUrl)?.value
+                        listOf(
+                            Video(
+                                videoUrl,
+                                if (quality != null) "$mirror - $quality" else mirror,
+                                videoUrl,
+                                streamHeaders,
+                            ),
+                        )
+                    }
                 }
-            }.toList()
+                .toList()
         }.distinctBy { it.videoUrl ?: it.url }
 
         val useSeekCache = preferences.getBoolean(PREF_SEEK_CACHE_KEY, true)
@@ -209,21 +272,24 @@ class HentaiMama :
     override fun videoListSelector() = throw UnsupportedOperationException()
 
     override fun List<Video>.sort(): List<Video> {
-        val quality = preferences.getString("preferred_quality", null)
-        if (quality != null) {
-            val newList = mutableListOf<Video>()
-            var preferred = 0
-            for (video in this) {
-                if (video.quality.contains(quality)) {
-                    newList.add(preferred, video)
-                    preferred++
-                } else {
-                    newList.add(video)
+        val rawPref = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)
+            ?.takeIf { it.isNotBlank() && it != "Mirror 1" }
+            ?: PREF_QUALITY_DEFAULT
+        return sortedWith(
+            compareByDescending<Video> { it.quality.contains(rawPref, ignoreCase = true) }
+                .thenByDescending { video ->
+                    when {
+                        video.quality.startsWith("HLS", ignoreCase = true) -> 4
+                        video.quality.startsWith("Mirror 2", ignoreCase = true) -> 3
+                        video.quality.startsWith("Mirror 3", ignoreCase = true) -> 2
+                        video.quality.startsWith("Beta", ignoreCase = true) -> 1
+                        else -> 0
+                    }
                 }
-            }
-            return newList
-        }
-        return this
+                .thenByDescending { video ->
+                    QUALITY_NUMBER_REGEX.find(video.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                },
+        )
     }
 
     override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
@@ -242,10 +308,13 @@ class HentaiMama :
         val cleanQuery = query.trim()
         // advance-search ignores ?s= now (404); text search lives on the WordPress /?s= endpoint.
         return if (cleanQuery.isNotEmpty()) {
-            val encodedQuery = java.net.URLEncoder.encode(cleanQuery, "UTF-8")
-            GET("$baseUrl/page/$page/?s=$encodedQuery")
+            val url = "$baseUrl/page/$page/".toHttpUrl().newBuilder()
+                .addQueryParameter("s", cleanQuery)
+                .build()
+            GET(url.toString(), headers)
         } else {
-            GET("$baseUrl/advance-search/page/$page/?${getSearchParameters(filters)}")
+            val url = buildFilterUrl(page, filters)
+            GET(url, headers)
         }
     }
 
@@ -291,7 +360,7 @@ class HentaiMama :
             title = PREF_QUALITY_TITLE
             entries = PREF_QUALITY_ENTRIES
             entryValues = PREF_QUALITY_ENTRIES
-            setDefaultValue("Mirror 2")
+            setDefaultValue(PREF_QUALITY_DEFAULT)
             summary = "%s"
 
             setOnPreferenceChangeListener { _, newValue ->
@@ -606,48 +675,47 @@ class HentaiMama :
 
     )
 
-    private fun getSearchParameters(filters: AnimeFilterList): String {
-        var totalstring = ""
-        var sortBy = ""
+    private fun buildFilterUrl(page: Int, filters: AnimeFilterList): String {
+        val urlBuilder = "$baseUrl/advance-search/page/$page/".toHttpUrl().newBuilder()
+        var sortBy = "weekly"
 
         filters.forEach { filter ->
             when (filter) {
-                is GenreList -> { // ---Genre
-                    filter.state.forEach { Genre ->
-                        if (Genre.state) {
-                            totalstring =
-                                totalstring + "&genres_filter%5B" + "%5D=" + Genre.id
+                is GenreList -> {
+                    filter.state.forEach { genre ->
+                        if (genre.state) {
+                            urlBuilder.addQueryParameter("genres_filter[]", genre.id)
                         }
                     }
                 }
 
-                is YearList -> { // ---Year
-                    filter.state.forEach { Year ->
-                        if (Year.state) {
-                            totalstring =
-                                totalstring + "&years_filter%5B" + "%5D=" + Year.id
+                is YearList -> {
+                    filter.state.forEach { year ->
+                        if (year.state) {
+                            urlBuilder.addQueryParameter("years_filter[]", year.id)
                         }
                     }
                 }
 
-                is ProducerList -> { // ---Producer
-                    filter.state.forEach { Producer ->
-                        if (Producer.state) {
-                            totalstring =
-                                totalstring + "&studios_filter%5B" + "%5D=" + Producer.id
+                is ProducerList -> {
+                    filter.state.forEach { producer ->
+                        if (producer.state) {
+                            urlBuilder.addQueryParameter("studios_filter[]", producer.id)
                         }
                     }
                 }
 
-                is OrderList -> { // ---Order
-                    sortBy = getOrder()[filter.state].id
+                is OrderList -> {
+                    sortBy = getOrder().getOrNull(filter.state)?.id ?: "weekly"
                 }
 
                 else -> {}
             }
         }
 
-        return "$totalstring&submit=Submit&filter=$sortBy"
+        urlBuilder.addQueryParameter("submit", "Submit")
+        urlBuilder.addQueryParameter("filter", sortBy)
+        return urlBuilder.build().toString()
     }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
@@ -660,15 +728,17 @@ class HentaiMama :
     companion object {
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_TITLE = "Preferred video quality"
+        private const val PREF_QUALITY_DEFAULT = "HLS"
         private const val PREF_SEEK_CACHE_KEY = "pref_seek_cache"
-        private val PREF_QUALITY_ENTRIES = arrayOf("Mirror 1", "Mirror 2", "Mirror 3", "HLS", "Beta")
+        private val PREF_QUALITY_ENTRIES = arrayOf("HLS", "Mirror 2", "Mirror 3", "Beta")
 
         private const val NEXT_PAGE_SELECTOR = "a.dt-pg-next, div.pagination-wraper div.resppages a, link[rel=next]"
         private val EPISODE_NUMBER_REGEX = Regex("""\d+(?:\.\d+)?""")
         private val DATE_FORMAT by lazy { SimpleDateFormat("MMM dd, yyyy", Locale.US) }
-        private val POST_ID_REGEX = Regex("""\ba:\s*'(\d+)'""")
-        private val IFRAME_SRC_REGEX = Regex("""src="([^"]+)"""")
+        private val POST_ID_REGEX = Regex("""\ba:\s*['"](\d+)['"]""")
+        private val IFRAME_SRC_REGEX = Regex("""src=["']([^"']+)["']""")
         private val STREAM_URL_REGEX = Regex("""https?://[^"'\s<>]+\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?""")
         private val QUALITY_REGEX = Regex("""\d{3,4}p""")
+        private val QUALITY_NUMBER_REGEX = Regex("""(\d{3,4})p""")
     }
 }

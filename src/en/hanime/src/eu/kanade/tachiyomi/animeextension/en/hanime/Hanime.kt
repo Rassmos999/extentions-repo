@@ -3,9 +3,9 @@ package eu.kanade.tachiyomi.animeextension.en.hanime
 import android.text.InputType
 import android.util.Log
 import androidx.preference.PreferenceScreen
+import aniyomi.lib.m3u8server.CfWebBridgeInterceptor
 import aniyomi.lib.m3u8server.M3u8ServerManager
 import aniyomi.lib.m3u8server.SmartTasteEngine
-import aniyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -22,7 +22,6 @@ import keiyoushi.utils.addListPreference
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
-import keiyoushi.utils.parallelFlatMap
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
 import kotlinx.coroutines.Dispatchers
@@ -33,9 +32,11 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.IOException
 import java.util.Locale
 
 class Hanime :
@@ -76,8 +77,15 @@ class Hanime :
         .add("sec-ch-ua-mobile", "?0")
         .add("sec-ch-ua-platform", "\"Android\"")
 
+    override val client: OkHttpClient = network.cloudflareClient.newBuilder()
+        .addInterceptor(CfWebBridgeInterceptor { baseUrl })
+        .build()
+
     /** Headers for video stream requests (m3u8, segments, AES key). */
     private fun videoHeaders(): Headers = headers.newBuilder()
+        .removeAll("content-type")
+        .removeAll("Content-Type")
+        .set("Accept", "*/*")
         .set("Referer", "https://player.hanime.tv/")
         .set("Origin", "https://player.hanime.tv")
         .build()
@@ -85,7 +93,6 @@ class Hanime :
     @Volatile
     private var authCookie: String? = null
 
-    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
     private val m3u8Server by lazy { M3u8ServerManager(client) }
 
     private val preferences by getPreferencesLazy()
@@ -197,8 +204,11 @@ class Hanime :
 
                 val response = client.newCall(GET("$cdnBaseUrl/api/v11/search_hvs", searchHeaders)).await()
                 val result = response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IOException("hanime.tv search API returned HTTP ${resp.code}")
+                    }
                     val jsonLine = resp.body.string()
-                    if (jsonLine.isEmpty()) {
+                    if (jsonLine.isBlank()) {
                         Log.w(TAG, "fetchSearchHits() — search API returned empty body")
                         emptyList()
                     } else {
@@ -210,8 +220,10 @@ class Hanime :
                         }
                     }
                 }
-                cachedSearchHits = result
-                cachedSearchHitsTimestamp = System.currentTimeMillis()
+                if (result.isNotEmpty()) {
+                    cachedSearchHits = result
+                    cachedSearchHitsTimestamp = System.currentTimeMillis()
+                }
                 result
             }
         }
@@ -599,41 +611,31 @@ class Hanime :
             return emptyList()
         }
 
-        val extracted = playable.parallelFlatMap { source ->
+        // Handshake sources are already per-quality HLS playlists served at extensionless
+        // `/hls/{id}/{token}` URLs whose segments are AES-128 encrypted `.html` files
+        // (`Content-Type: text/html`). Always route them through the local `/m3u8` proxy
+        // (with `forceHls = true`) so mpv/ExoPlayer receives decrypted `video/mp2t` segments.
+        val extracted = playable.map { source ->
             val streamUrl = resolveStreamUrl(source.src)
             val qualityLabel = source.label?.takeIf { it.isNotBlank() }
                 ?: source.height?.let { "${it}p" }
                 ?: "Video"
-            try {
-                playlistUtils.extractFromHls(
-                    playlistUrl = streamUrl,
-                    masterHeaders = playerHeaders,
-                    videoHeaders = playerHeaders,
-                    videoNameGen = { quality ->
-                        if (quality == "Video") qualityLabel else quality
-                    },
-                )
-            } catch (e: Exception) {
-                Log.w(
-                    TAG,
-                    "parseHandshakeSources() — HLS extract failed for $qualityLabel: " +
-                        "${e.javaClass.simpleName}: ${e.message}",
-                )
-                listOf(Video(streamUrl, qualityLabel, streamUrl, headers = playerHeaders))
-            }
-        }
-        return if (preferences.getBoolean(PREF_SEEK_CACHE_KEY, true)) {
-            m3u8Server.wrapVideosForCache(
-                videos = extracted,
-                cacheHls = true,
-                cacheMp4 = true,
-                defaultReferer = "https://player.hanime.tv/",
-                defaultOrigin = "https://player.hanime.tv",
-                defaultUserAgent = playerHeaders["User-Agent"],
+            Video(
+                url = streamUrl,
+                quality = qualityLabel,
+                videoUrl = streamUrl,
+                headers = playerHeaders,
             )
-        } else {
-            extracted
         }
+        return m3u8Server.wrapVideosForCache(
+            videos = extracted,
+            cacheHls = true,
+            cacheMp4 = false,
+            defaultReferer = "https://player.hanime.tv/",
+            defaultOrigin = "https://player.hanime.tv",
+            defaultUserAgent = playerHeaders["User-Agent"],
+            forceHls = true,
+        )
     }
 
     /** Resolve handshake relative `/hls/...` paths against the site origin. */

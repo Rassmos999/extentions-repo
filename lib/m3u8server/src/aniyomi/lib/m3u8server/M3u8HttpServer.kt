@@ -313,9 +313,18 @@ class M3u8HttpServer(
         reqBuilder.header("Accept-Encoding", "identity")
 
         return executeWithFallback(reqBuilder.build(), url) { response ->
-            val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()
+            val rawContentType = response.header("Content-Type")?.substringBefore(';')?.trim()
                 ?.takeIf { it.isNotBlank() && !it.startsWith("text/html", ignoreCase = true) }
-                ?: "video/mp4"
+            val urlPathLower = url.substringBefore('?').lowercase()
+            val contentType = when {
+                rawContentType == null || rawContentType.equals("application/octet-stream", ignoreCase = true) -> when {
+                    urlPathLower.endsWith(".webm") -> "video/webm"
+                    urlPathLower.endsWith(".mkv") -> "video/x-matroska"
+                    else -> "video/mp4"
+                }
+
+                else -> rawContentType
+            }
             val contentRange = response.header("Content-Range")
             if (response.code == 206 && contentRange != null) {
                 val total = parseContentRangeTotal(contentRange)
@@ -866,10 +875,10 @@ class M3u8HttpServer(
                                 modifiedLines.add(line)
                             } else {
                                 val resolvedKeyUrl = resolveHlsUrl(baseHttpUrl, keyUri)
-                                val iv = attributes["IV"]
+                                val iv = attributes["IV"]?.takeIf { it.isNotBlank() }
                                 currentKey = HlsKey(
                                     url = resolvedKeyUrl,
-                                    iv = iv?.let { it.normalizeHlsIv() } ?: segmentSequence.toHlsIv(),
+                                    explicitIv = iv?.normalizeHlsIv(),
                                 )
                             }
                         }
@@ -905,11 +914,19 @@ class M3u8HttpServer(
                         modifiedLines.add(buildChildM3u8Url(serverPort, resolvedUrl, referer, userAgent, origin, cookie))
                     } else {
                         val segIdx = segmentTasks.size
+                        // Per RFC 8216 §5.2, when EXT-X-KEY omits IV, each media segment uses
+                        // its own Media Sequence Number as the 128-bit big-endian IV.
+                        val resolvedKey = currentKey?.let { key ->
+                            ResolvedHlsKey(
+                                url = key.url,
+                                iv = key.explicitIv ?: segmentSequence.toHlsIv(),
+                            )
+                        }
                         segmentTasks.add(
                             SegmentTask(
                                 url = resolvedUrl,
-                                keyUrl = currentKey?.url,
-                                iv = currentKey?.iv,
+                                keyUrl = resolvedKey?.url,
+                                iv = resolvedKey?.iv,
                                 headers = taskHeaders,
                             ),
                         )
@@ -917,7 +934,7 @@ class M3u8HttpServer(
                             createLocalSegmentUrl(
                                 serverPort = serverPort,
                                 segmentUrl = resolvedUrl,
-                                key = currentKey,
+                                key = resolvedKey,
                                 referer = referer,
                                 userAgent = userAgent,
                                 origin = origin,
@@ -926,8 +943,8 @@ class M3u8HttpServer(
                                 segmentIndex = segIdx,
                             ),
                         )
+                        segmentSequence++
                     }
-                    segmentSequence++
                 }
             }
         }
@@ -972,7 +989,9 @@ class M3u8HttpServer(
         return sb.toString()
     }
 
-    private data class HlsKey(val url: String, val iv: String)
+    private data class HlsKey(val url: String, val explicitIv: String?)
+
+    private data class ResolvedHlsKey(val url: String, val iv: String)
 
     private val hlsAttributeRegex = Regex("""([A-Z0-9-]+)=("[^"]*"|[^,]*)""")
 
@@ -985,7 +1004,7 @@ class M3u8HttpServer(
     private fun createLocalSegmentUrl(
         serverPort: Int,
         segmentUrl: String,
-        key: HlsKey?,
+        key: ResolvedHlsKey?,
         referer: String? = null,
         userAgent: String? = null,
         origin: String? = null,

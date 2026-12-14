@@ -95,8 +95,9 @@ class M3u8ServerManager(
         defaultReferer: String? = null,
         defaultOrigin: String? = null,
         defaultUserAgent: String? = null,
+        forceHls: Boolean = false,
     ): List<Video> {
-        if ((!cacheHls && !cacheMp4) || videos.isEmpty()) return videos
+        if ((!cacheHls && !cacheMp4 && !forceHls) || videos.isEmpty()) return videos
         return videos.map { video ->
             val rawUrl = (video.videoUrl ?: video.url).trim()
             if (rawUrl.isBlank() ||
@@ -109,7 +110,9 @@ class M3u8ServerManager(
             }
 
             val lower = rawUrl.lowercase()
-            val isHls = lower.contains(".m3u8") || lower.contains("application/vnd.apple.mpegurl")
+            val isHls = forceHls ||
+                lower.contains(".m3u8") ||
+                lower.contains("application/vnd.apple.mpegurl")
             val isProgressive = !isHls && (lower.startsWith("http://") || lower.startsWith("https://"))
 
             val referer = video.headers?.get("Referer") ?: video.headers?.get("referer") ?: defaultReferer
@@ -118,7 +121,7 @@ class M3u8ServerManager(
             val cookie = video.headers?.get("Cookie") ?: video.headers?.get("cookie")
 
             val proxied = when {
-                isHls && cacheHls -> processM3u8Url(rawUrl, referer, userAgent, origin, cookie)
+                isHls && (cacheHls || forceHls) -> processM3u8Url(rawUrl, referer, userAgent, origin, cookie)
                 isProgressive && cacheMp4 -> processMediaUrl(rawUrl, referer, userAgent, origin, cookie)
                 else -> null
             } ?: return@map video
