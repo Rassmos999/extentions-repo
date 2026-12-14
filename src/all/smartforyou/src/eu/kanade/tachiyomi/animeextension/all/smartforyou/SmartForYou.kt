@@ -1920,22 +1920,70 @@ class SmartForYou :
     }
 
     private fun extractXMoviesVideos(pageUrl: String): List<Video> {
-        val html = fetchHtml(cfClientFor("https://xmoviesforyou.com"), pageUrl, "https://xmoviesforyou.com/")
+        val origin = "https://xmoviesforyou.com"
+        val cfClient = cfClientFor(origin)
+        val html = fetchHtml(cfClient, pageUrl, "$origin/")
         val videos = mutableListOf<Video>()
-        val videoId = Regex("""["']videoId["']\s*:\s*["']?([a-zA-Z0-9_-]+)["']?""").find(html)?.groupValues?.get(1)
+        val videoId = Regex("""(?:const|let|var)\s+videoId\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.get(1)
+            ?: Regex("""["']videoId["']\s*:\s*["']?([a-zA-Z0-9_-]+)["']?""").find(html)?.groupValues?.get(1)
             ?: Regex("""/api/stream/([a-zA-Z0-9_-]+)""").find(html)?.groupValues?.get(1)
-        val target = Regex("""["']target["']\s*:\s*["']([^"']+)["']""").find(html)?.groupValues?.get(1).orEmpty()
+        val target = Regex("""(?:const|let|var)\s+target\s*=\s*["']([^"']*)["']""").find(html)?.groupValues?.get(1)
+            ?: Regex("""["']target["']\s*:\s*["']([^"']*)["']""").find(html)?.groupValues?.get(1)
+            ?: ""
         if (!videoId.isNullOrBlank()) {
-            runCatching {
-                val apiUrl = "https://xmoviesforyou.com/api/stream/$videoId" + if (target.isNotBlank()) "?target=${URLEncoder.encode(target, "UTF-8")}" else ""
-                val apiHeaders = desktopHeaders(pageUrl).newBuilder().set("Accept", "application/json, */*").build()
-                cfClientFor("https://xmoviesforyou.com").newCall(GET(apiUrl, apiHeaders)).execute().use { r ->
-                    if (!r.isSuccessful) return@use
-                    val hls = JSONObject(r.body.string()).optString("url").replace("\\/", "/").trim()
-                    if (hls.startsWith("http")) {
-                        if (!m3u8Server.isRunning()) m3u8Server.startServer()
-                        val local = m3u8Server.processM3u8Url(hls, referer = "https://xmoviesforyou.com/", userAgent = DESKTOP_UA, origin = "https://xmoviesforyou.com")
-                        if (local != null) videos += Video(local, "XMovies - HLS", local)
+            val apiUrl = "$origin/api/stream/$videoId" + if (target.isNotBlank()) "?target=${URLEncoder.encode(target, "UTF-8")}" else ""
+            val apiHeaders = desktopHeaders(pageUrl).newBuilder().set("Accept", "application/json, */*").build()
+            var hlsUrl: String? = null
+            repeat(2) { attempt ->
+                if (hlsUrl != null) return@repeat
+                val res = runCatching {
+                    cfClient.newCall(GET(apiUrl, apiHeaders)).execute().use { r ->
+                        r.code to (if (r.isSuccessful) r.body.string() else "")
+                    }
+                }.getOrNull() ?: return@repeat
+                val (code, body) = res
+                if (code == 200 && body.isNotBlank()) {
+                    hlsUrl = runCatching { JSONObject(body).optString("url") }.getOrNull()
+                        ?.takeIf(String::isNotBlank)
+                        ?: Regex(""""url"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1)
+                            ?.replace("\\u0026", "&")
+                            ?.replace("\\/", "/")
+                } else if (code == 429 && attempt == 0) {
+                    runCatching { Thread.sleep(600L) }
+                }
+            }
+            val resolvedHls = hlsUrl?.trim()
+            if (!resolvedHls.isNullOrBlank() && resolvedHls.startsWith("http")) {
+                val hlsHeaders = desktopHeaders("$origin/").newBuilder()
+                    .set("Accept", "*/*")
+                    .set("Origin", origin)
+                    .set("Accept-Encoding", "identity")
+                    .build()
+                val playlistBody = runCatching {
+                    cfClient.newCall(GET(resolvedHls, hlsHeaders)).execute().use { r ->
+                        if (!r.isSuccessful) "" else r.body.string()
+                    }
+                }.getOrDefault("")
+                if (playlistBody.trimStart().startsWith("#EXTM3U")) {
+                    if (!m3u8Server.isRunning()) m3u8Server.startServer()
+                    val baseHttp = resolvedHls.toHttpUrlOrNull()
+                    val lines = playlistBody.lines().map(String::trim)
+                    val variants = mutableListOf<Video>()
+                    for (i in lines.indices) {
+                        val line = lines[i]
+                        if (!line.startsWith("#EXT-X-STREAM-INF")) continue
+                        val next = lines.getOrNull(i + 1)?.takeIf { it.isNotBlank() && !it.startsWith("#") } ?: continue
+                        val variantUrl = baseHttp?.resolve(next)?.toString() ?: continue
+                        val local = m3u8Server.processM3u8Url(variantUrl, referer = "$origin/", userAgent = DESKTOP_UA, origin = origin) ?: continue
+                        val h = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1)?.toIntOrNull()
+                        val label = if (h != null) "XMovies - Direct HLS ${h}p" else "XMovies - Direct HLS"
+                        variants += Video(local, label, local)
+                    }
+                    if (variants.isNotEmpty()) {
+                        videos += variants
+                    } else {
+                        val local = m3u8Server.processM3u8Url(resolvedHls, referer = "$origin/", userAgent = DESKTOP_UA, origin = origin)
+                        if (local != null) videos += Video(local, "XMovies - Direct HLS", local)
                     }
                 }
             }
@@ -1944,8 +1992,14 @@ class SmartForYou :
             val doc = Jsoup.parse(html, pageUrl)
             val mirrors = doc.select("a[href]")
                 .map { it.attr("href").trim() }
-                .filter { it.startsWith("http") && listOf("dood", "streamtape", "mixdrop", "ds2play", "myvidplay").any { h -> h in it.lowercase(Locale.ROOT) } }
-                .distinct().take(3)
+                .filter {
+                    val lower = it.lowercase(Locale.ROOT)
+                    it.startsWith("http") && listOf(
+                        "playmogo", "dood", "d000d", "d0o0d", "ds2play", "d-s.io", "myvidplay", "do7go", "vide0",
+                        "streamtape", "streamta.pe", "mixdrop", "mxdrop",
+                    ).any { h -> h in lower }
+                }
+                .distinct().take(4)
             for (m in mirrors) {
                 videos += extractGenericEmbed(m, pageUrl, "XMovies")
                 if (videos.isNotEmpty()) break
@@ -2074,9 +2128,17 @@ class SmartForYou :
         // Dedicated host extractors
         runCatching {
             when {
-                "streamtape" in lower -> return streamTapeExtractor.videosFromUrl(embedUrl)
-                "dood" in lower || "ds2play" in lower || "myvidplay" in lower || "d000d" in lower -> return doodExtractor.videosFromUrl(embedUrl)
-                "mixdrop" in lower -> return mixDropExtractor.videosFromUrl(embedUrl)
+                "streamtape" in lower || "streamta.pe" in lower -> return streamTapeExtractor.videosFromUrl(embedUrl)
+
+                "playmogo" in lower || "dood" in lower || "ds2play" in lower || "myvidplay" in lower ||
+                    "d000d" in lower || "d0o0d" in lower || "d-s.io" in lower || "do7go" in lower || "vide0" in lower -> {
+                    return doodExtractor.videosFromUrl(embedUrl.replace("/d/", "/e/"))
+                }
+
+                "mixdrop" in lower || "mxdrop" in lower -> {
+                    return mixDropExtractor.videosFromUrl(embedUrl.replace("/f/", "/e/"))
+                }
+
                 "voe." in lower -> return voeExtractor.videosFromUrl(embedUrl)
             }
         }

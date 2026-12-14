@@ -433,10 +433,10 @@
   {
     "name": "Aniyomi: Smart For You",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.smartforyou",
-    "apk": "aniyomi-all.smartforyou-v14.9.apk",
+    "apk": "aniyomi-all.smartforyou-v14.10.apk",
     "lang": "all",
-    "code": 9,
-    "version": "14.9",
+    "code": 10,
+    "version": "14.10",
     "nsfw": 1,
     "sources": [
       {
@@ -587,10 +587,10 @@
   {
     "name": "Aniyomi: XMoviesForYou",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.xmoviesforyou",
-    "apk": "aniyomi-all.xmoviesforyou-v14.10.apk",
+    "apk": "aniyomi-all.xmoviesforyou-v14.11.apk",
     "lang": "all",
-    "code": 10,
-    "version": "14.10",
+    "code": 11,
+    "version": "14.11",
     "nsfw": 1,
     "sources": [
       {

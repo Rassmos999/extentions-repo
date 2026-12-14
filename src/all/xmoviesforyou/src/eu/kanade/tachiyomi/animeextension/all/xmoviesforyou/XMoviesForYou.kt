@@ -62,9 +62,13 @@ class XMoviesForYou :
         SmartTasteEngine(preferences, sourceKey = "xmoviesforyou").also { it.syncSeedFromPreferences() }
     }
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage = tasteEngine.rerankPage(super.getPopularAnime(page))
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.rerankPage(super.getPopularAnime(page))
+    }
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage = tasteEngine.rerankPage(super.getLatestUpdates(page))
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.rerankPage(super.getLatestUpdates(page))
+    }
 
     override val name = "XMoviesForYou"
 
@@ -129,7 +133,9 @@ class XMoviesForYou :
     }
 
     // =============================== Search ===============================
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = tasteEngine.onSearchResult(page, query, getSearchAnimeBase(page, query, filters))
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.onSearchResult(page, query, getSearchAnimeBase(page, query, filters))
+    }
 
     private suspend fun getSearchAnimeBase(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         val cleanQuery = query.trim()
@@ -711,14 +717,14 @@ class XMoviesForYou :
         private const val PREF_SERVER_DEFAULT = "Direct HLS"
 
         private val PAGE_NUM_REGEX = Regex("""/page/(\d+)""")
-        private val VIDEO_ID_REGEX = Regex("""const\s+videoId\s*=\s*"([^"]+)"""")
-        private val TARGET_REGEX = Regex("""const\s+target\s*=\s*"([^"]+)"""")
+        private val VIDEO_ID_REGEX = Regex("""(?:const|let|var)\s+videoId\s*=\s*["']([^"']+)["']""")
+        private val TARGET_REGEX = Regex("""(?:const|let|var)\s+target\s*=\s*["']([^"']*)["']""")
         private val STREAM_URL_JSON_REGEX = Regex(""""url"\s*:\s*"([^"]+)"""")
         private val DATE_PUBLISHED_REGEX = Regex(""""datePublished"\s*:\s*"([^"]+)"""")
         private val QUALITY_NUM_REGEX = Regex("""(?i)(2160|1440|1080|720|480|360|240)p?""")
         private val RESOLUTION_HEIGHT_REGEX = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
 
-        private val DOOD_HOSTS = listOf("playmogo", "dood", "d0o0d", "ds2play", "d-s.io", "myvidplay")
+        private val DOOD_HOSTS = listOf("playmogo", "dood", "d000d", "d0o0d", "ds2play", "d-s.io", "myvidplay", "do7go", "vide0")
         private val MIRROR_HOSTS = DOOD_HOSTS + listOf("streamtape", "streamta.pe", "mixdrop", "mxdrop")
 
         private val NON_VIDEO_PREFIXES = listOf(
