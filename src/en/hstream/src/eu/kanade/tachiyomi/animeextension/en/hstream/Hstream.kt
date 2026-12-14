@@ -19,6 +19,8 @@ import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -36,18 +38,26 @@ class Hstream :
         SmartTasteEngine(preferences, sourceKey = "hstream").also { it.syncSeedFromPreferences() }
     }
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage = tasteEngine.rerankPage(super.getPopularAnime(page))
-
-    override suspend fun getLatestUpdates(page: Int): AnimesPage = tasteEngine.rerankPage(super.getLatestUpdates(page))
-
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime = super.getAnimeDetails(anime).also { tasteEngine.recordDetails(anime, it) }
-
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        tasteEngine.recordLibraryAnime(anime)
-        return super.getEpisodeList(anime)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.rerankPage(super.getPopularAnime(page))
     }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = super.getVideoList(episode).also { if (it.isNotEmpty()) tasteEngine.recordPlayByUrl(episode.url) }
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.rerankPage(super.getLatestUpdates(page))
+    }
+
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime = withContext(Dispatchers.IO) {
+        super.getAnimeDetails(anime).also { tasteEngine.recordDetails(anime, it) }
+    }
+
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) {
+        tasteEngine.recordLibraryAnime(anime)
+        super.getEpisodeList(anime)
+    }
+
+    override suspend fun getVideoList(episode: SEpisode): List<Video> = withContext(Dispatchers.IO) {
+        super.getVideoList(episode).also { if (it.isNotEmpty()) tasteEngine.recordPlayByUrl(episode.url) }
+    }
 
     override val name = "Hstream"
 
@@ -95,7 +105,9 @@ class Hstream :
     // =============================== Search ===============================
     override fun getFilterList() = HstreamFilters.FILTER_LIST
 
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = tasteEngine.onSearchResult(page, query, getSearchAnimeBase(page, query, filters))
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.onSearchResult(page, query, getSearchAnimeBase(page, query, filters))
+    }
 
     private suspend fun getSearchAnimeBase(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         if (query.startsWith("https://")) {

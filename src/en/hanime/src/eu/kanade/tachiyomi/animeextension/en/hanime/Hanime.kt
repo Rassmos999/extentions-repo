@@ -235,7 +235,9 @@ class Hanime :
 
     override fun popularAnimeParse(response: Response) = throw UnsupportedOperationException()
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage = tasteEngine.rerankPage(getPopularAnimeBase(page))
+    override suspend fun getPopularAnime(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.rerankPage(getPopularAnimeBase(page))
+    }
 
     private suspend fun getPopularAnimeBase(page: Int): AnimesPage {
         val allHits = fetchSearchHits()
@@ -257,7 +259,9 @@ class Hanime :
 
     override fun searchAnimeParse(response: Response) = throw UnsupportedOperationException()
 
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = tasteEngine.onSearchResult(page, query, getSearchAnimeBase(page, query, filters))
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.onSearchResult(page, query, getSearchAnimeBase(page, query, filters))
+    }
 
     private suspend fun getSearchAnimeBase(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         val (includedTags, blackListedTags, brands, tagsMode, orderBy, ordering) = getSearchParameters(filters)
@@ -281,7 +285,9 @@ class Hanime :
 
     override fun latestUpdatesParse(response: Response) = throw UnsupportedOperationException()
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage = tasteEngine.rerankPage(getLatestUpdatesBase(page))
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = withContext(Dispatchers.IO) {
+        tasteEngine.rerankPage(getLatestUpdatesBase(page))
+    }
 
     private suspend fun getLatestUpdatesBase(page: Int): AnimesPage {
         val allHits = fetchSearchHits()
@@ -471,7 +477,9 @@ class Hanime :
 
     // ── Anime Details ──────────────────────────────────────────────────
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime = getAnimeDetailsBase(anime).also { tasteEngine.recordDetails(anime, it) }
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime = withContext(Dispatchers.IO) {
+        getAnimeDetailsBase(anime).also { tasteEngine.recordDetails(anime, it) }
+    }
 
     private suspend fun getAnimeDetailsBase(anime: SAnime): SAnime {
         val slug = anime.url.substringAfterLast("/").substringBefore("?")
@@ -520,7 +528,9 @@ class Hanime :
 
     // ── Video List ─────────────────────────────────────────────────────
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = getVideoListBase(episode).also { if (it.isNotEmpty()) tasteEngine.recordPlayByUrl(episode.url) }
+    override suspend fun getVideoList(episode: SEpisode): List<Video> = withContext(Dispatchers.IO) {
+        getVideoListBase(episode).also { if (it.isNotEmpty()) tasteEngine.recordPlayByUrl(episode.url) }
+    }
 
     private suspend fun getVideoListBase(episode: SEpisode): List<Video> {
         setAuthCookie()
@@ -665,9 +675,9 @@ class Hanime :
 
     override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) {
         tasteEngine.recordLibraryAnime(anime)
-        return getEpisodeListBase(anime)
+        getEpisodeListBase(anime)
     }
 
     private suspend fun getEpisodeListBase(anime: SAnime): List<SEpisode> {
